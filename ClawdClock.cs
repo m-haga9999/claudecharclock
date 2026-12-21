@@ -42,7 +42,8 @@ static class Art
     }
 
     // Draws Clawd centred on (cx, cy); each quarter is pw x ph.
-    public static void Clawd(Graphics g, Brush b, float cx, float cy, float pw, float ph)
+    // eyesClosed fills the two eye holes (for blinking).
+    public static void Clawd(Graphics g, Brush b, float cx, float cy, float pw, float ph, bool eyesClosed = false)
     {
         int cols = ART.Max(l => l.Length);
         float x0 = cx - cols * 2 * pw / 2, y0 = cy - ART.Length * 2 * ph / 2;
@@ -56,6 +57,12 @@ static class Art
                     if (q[i] == '1')
                         g.FillRectangle(b, x0 + (c * 2 + i % 2) * pw, y0 + (r * 2 + i / 2) * ph, pw + 0.05f, ph + 0.05f);
             }
+        if (eyesClosed)
+        {
+            // the eyes are the missing lower quarters of '▛' (column 2) and '▜' (column 6) in the top row
+            g.FillRectangle(b, x0 + 5 * pw, y0 + ph, pw + 0.05f, ph + 0.05f);
+            g.FillRectangle(b, x0 + 12 * pw, y0 + ph, pw + 0.05f, ph + 0.05f);
+        }
         g.SmoothingMode = old;
     }
 
@@ -118,6 +125,21 @@ class ClockForm : Form
     int lastMin = -1;
     DateTime hopStart = DateTime.MinValue;
 
+    // Random moves every few minutes, always inside the dial
+    enum Act { None, Jump, Walk, Blink, Spin }
+    static readonly double[] ActSeconds = { 0, 1.2, 4.0, 0.9, 1.0 };
+    readonly Random rnd = new Random();
+    Act act = Act.None;
+    DateTime actStart, nextAct;
+
+    // CLAWD_DEMO=1 runs every move in turn, one second apart (for checking the animations)
+    static readonly bool demo = Environment.GetEnvironmentVariable("CLAWD_DEMO") == "1";
+    int demoNext = 1;
+
+    void StartAct(Act a) { act = a; actStart = DateTime.Now; }
+    Act PickAct() { if (!demo) return (Act)rnd.Next(1, 5); var a = (Act)demoNext; demoNext = demoNext % 4 + 1; return a; }
+    void ScheduleNext() { nextAct = DateTime.Now.AddSeconds(demo ? 1 : rnd.Next(120, 301)); } // every 2 to 5 minutes
+
     int Px(int logical) { return (int)Math.Round(logical * dpi); }
 
     public ClockForm()
@@ -146,6 +168,7 @@ class ClockForm : Form
         menu.Items.Add(topItem);
         menu.Items.Add(sizeItem);
         menu.Items.Add(startupItem);
+        menu.Items.Add("Clawd を動かす", null, (s, e) => StartAct((Act)rnd.Next(1, 5)));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("終了", null, (s, e) => Close());
         menu.Opening += (s, e) => { topItem.Checked = TopMost; startupItem.Checked = IsStartup(); };
@@ -156,6 +179,7 @@ class ClockForm : Form
         LoadSettings();
         MouseWheel += (s, e) => SetSide(Width + (e.Delta > 0 ? Px(10) : -Px(10)));
         ResizeEnd += (s, e) => SaveSettings();
+        ScheduleNext();
         timer.Interval = 40;
         timer.Tick += (s, e) => Invalidate();
         timer.Start();
@@ -256,10 +280,42 @@ class ClockForm : Form
                     (float)(100 + r2 * Math.Sin(a)), (float)(100 - r2 * Math.Cos(a)));
             }
 
-        // Clawd, with a small hop
+        // Clawd: a small hop every minute, and a random move every few minutes
+        if (act == Act.None && now >= nextAct) { StartAct(PickAct()); ScheduleNext(); }
         double ms = (now - hopStart).TotalMilliseconds;
-        float dy = ms >= 0 && ms < 500 ? (float)(-6 * Math.Sin(Math.PI * ms / 500)) : 0;
-        using (var orange = new SolidBrush(Art.Orange)) Art.Clawd(g, orange, 100, 128 + dy, 2.6f, 5.2f);
+        float dx = 0, dy = ms >= 0 && ms < 500 ? (float)(-6 * Math.Sin(Math.PI * ms / 500)) : 0;
+        float flip = 1;
+        bool eyesClosed = false;
+        if (act != Act.None)
+        {
+            double t = (now - actStart).TotalSeconds / ActSeconds[(int)act];
+            if (t >= 1) act = Act.None;
+            else switch (act)
+            {
+                case Act.Jump: // two hops, the second higher
+                    double h = t < 0.45 ? 7 : 12, p = t < 0.45 ? t / 0.45 : (t - 0.45) / 0.55;
+                    dy = (float)(-h * Math.Sin(Math.PI * p));
+                    break;
+                case Act.Walk: // walk right, back, left, back, bobbing with each step
+                    dx = (float)(38 * Math.Sin(2 * Math.PI * t));
+                    flip = Math.Cos(2 * Math.PI * t) >= 0 ? 1 : -1;
+                    dy = (float)(-1.6 * Math.Abs(Math.Sin(Math.PI * 12 * t)));
+                    break;
+                case Act.Blink: // blink twice
+                    eyesClosed = (t > 0.1 && t < 0.28) || (t > 0.5 && t < 0.68);
+                    break;
+                case Act.Spin: // turn around once
+                    double c = Math.Cos(2 * Math.PI * t);
+                    flip = (float)(Math.Abs(c) < 0.06 ? 0.06 * Math.Sign(c == 0 ? 1 : c) : c);
+                    dy = (float)(-4 * Math.Sin(Math.PI * t));
+                    break;
+            }
+        }
+        var cs = g.Save();
+        g.TranslateTransform(100 + dx, 128 + dy);
+        g.ScaleTransform(flip, 1);
+        using (var orange = new SolidBrush(Art.Orange)) Art.Clawd(g, orange, 0, 0, 2.6f, 5.2f, eyesClosed);
+        g.Restore(cs);
 
         double sec = now.Second + now.Millisecond / 1000.0;
         double min = now.Minute + sec / 60;
